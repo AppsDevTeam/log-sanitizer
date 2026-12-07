@@ -136,13 +136,20 @@ final class SensitiveDataSanitizer
 	 * E-mail v textu. Lokalni cast schvalne bez `=`, `&`, `?` a `/`, ktere RFC
 	 * pripousti: v query stringu (`?email=jan@...`) by jinak spolkla i nazev
 	 * parametru.
+	 *
+	 * Pismena jako Unicode tridy, ne A-Z: adresa s diakritikou (RFC 6531, IDN
+	 * domena) by se jinak zamaskovala jen od posledniho znaku s hackem, nebo
+	 * vubec. Domena nejvyssi urovne muze byt i v punycode (`xn--p1ai`).
 	 */
-	private const string EMAIL_PATTERN = '/[A-Za-z0-9._%+*\-]+@((?:[A-Za-z0-9](?:[A-Za-z0-9\-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63})\b/';
+	private const string EMAIL_PATTERN = '/[\p{L}\p{M}\p{N}._%+*\-]+@((?:[\p{L}\p{N}](?:[\p{L}\p{M}\p{N}\-]{0,61}[\p{L}\p{M}\p{N}])?\.)+(?:\p{L}{2,63}|xn--[a-z0-9\-]{1,59}))(?![\p{L}\p{M}\p{N}])/u';
 
 	/**
 	 * Telefon v textu jen v mezinarodnim tvaru s `+`. Cislo bez predvolby se
 	 * v textu neda odlisit od cisla objednavky nebo casove znacky - to pokryva
 	 * jen maskovani podle klice.
+	 *
+	 * Horni mez dava delka vzoru (22 znaku za `+`), ne E.164: cislo s linkou
+	 * (`+420 777 123 456 1234`) ma cislic vic nez 15 a je to porad telefon.
 	 */
 	private const string PHONE_PATTERN = '/(?<![\w+*])\+\d[\d \-().]{6,20}\d(?!\d)/';
 
@@ -153,6 +160,9 @@ final class SensitiveDataSanitizer
 	 * maskIbansIn() zkracuje po mezerach, dokud neprojde kontrolou.
 	 */
 	private const string IBAN_PATTERN = '/\b[A-Z]{2}\d{2}(?: ?[A-Z0-9]{4}){2,7}(?: ?[A-Z0-9]{1,4})?\b/';
+
+	/** posledni slovo klice, se kterym klic nese identifikator, ne osobni udaj */
+	private const array ID_SUFFIXES = ['id', 'ids'];
 
 	/** cislice, od kterych je hodnota pod klicem telefonu nebo uctu povazovana za cislo */
 	private const int PERSONAL_NUMBER_MIN_DIGITS = 6;
@@ -228,6 +238,13 @@ final class SensitiveDataSanitizer
 	/** Druh osobniho udaje, ktery klic nese, nebo null. */
 	public function personalDataType(string $key): ?PersonalDataType
 	{
+		// `phone_id`, `bankAccountId`, `email_ids` jsou odkazy na zaznam, ktere
+		// jsou potreba k ladeni, ne udaj sam - podretezcova shoda by je zkratila
+		$words = self::words($key);
+		if (in_array(end($words), self::ID_SUFFIXES, true)) {
+			return null;
+		}
+
 		foreach ($this->personalDataKeys as $type => $keys) {
 			if (self::matchesKey($key, $keys)) {
 				return PersonalDataType::from($type);
@@ -586,8 +603,7 @@ final class SensitiveDataSanitizer
 				static function (array $match): string {
 					$digits = strlen(preg_replace('/\D/', '', $match[0]) ?? '');
 
-					// E.164 ma nejvys 15 cislic; delsi je neco jineho
-					return $digits >= 8 && $digits <= 15 ? self::maskDigits($match[0], 3, 0) : $match[0];
+					return $digits >= 8 ? self::maskDigits($match[0], 3, 0) : $match[0];
 				},
 				$value,
 			) ?? $value;

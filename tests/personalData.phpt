@@ -57,6 +57,16 @@ Assert::null($s->personalDataType('hotel'), '"tel" jen jako cele slovo');
 Assert::null($s->personalDataType('account_partner_external_id'));
 Assert::null($s->personalDataType('mailing_list'));
 
+// --- identifikator zaznamu neni osobni udaj: k ladeni je potreba cely ---
+Assert::null($s->personalDataType('phone_id'));
+Assert::null($s->personalDataType('bankAccountId'));
+Assert::null($s->personalDataType('EMAIL_IDS'));
+Assert::same(
+	['bank_account_id' => 12345678, 'phone_id' => '12345678', 'phoneIds' => [12345678]],
+	$s->sanitize(['bank_account_id' => 12345678, 'phone_id' => '12345678', 'phoneIds' => [12345678]]),
+);
+Assert::same(PersonalDataType::Phone, $s->personalDataType('phone_idd'), 'jen cele posledni slovo');
+
 // --- e-mail: zustava domena ---
 Assert::same(['email' => '***@sub.example.co.uk'], $s->sanitize(['email' => 'a.b+tag@sub.example.co.uk']));
 Assert::same(['email' => 'welcome'], $s->sanitize(['email' => 'welcome']), 'bez @ to neni adresa (sablona, priznak)');
@@ -103,6 +113,14 @@ Assert::same(
 Assert::same(['search' => 'email=***@example.com&x=1'], $s->sanitize(['search' => 'email=jan@example.com&x=1']), 'nazev parametru zustava');
 Assert::same('admin@localhost', $s->sanitize('admin@localhost'));
 
+// --- obsah: e-mail s diakritikou (RFC 6531) a IDN domenou ---
+Assert::same('Od ***@example.com.', $s->sanitize('Od jiří.novák@example.com.'));
+Assert::same('Od ***@příklad.cz.', $s->sanitize('Od jan@příklad.cz.'));
+Assert::same('***@пример.рф', $s->sanitize('иван@пример.рф'));
+Assert::same('***@xn--e1afmkfd.xn--p1ai', $s->sanitize('ivan@xn--e1afmkfd.xn--p1ai'));
+Assert::same(['email' => '***@příklad.cz'], $s->sanitize(['email' => 'jiří@příklad.cz']));
+Assert::same(['email' => '***@příklad.cz'], $s->sanitize($s->sanitize(['email' => 'jiří@příklad.cz'])));
+
 // --- obsah: IBAN s kontrolnim souctem, kompaktni i po ctvericich ---
 Assert::same('Vratit na CZ******************5399.', $s->sanitize('Vratit na CZ6508000000192000145399.'));
 Assert::same('IBAN CZ** **** **** **** **** 5399 ABCD', $s->sanitize('IBAN CZ65 0800 0000 1920 0014 5399 ABCD'), 'slovo za IBANem zustava');
@@ -113,6 +131,9 @@ Assert::same('ab12cdef0123456789abcdef', $s->sanitize('ab12cdef0123456789abcdef'
 // --- obsah: telefon jen s mezinarodni predvolbou ---
 Assert::same('Volal +*** *** *** 456 vcera', $s->sanitize('Volal +420 777 123 456 vcera'));
 Assert::same('{"to":"+*********456"}', $s->sanitizeJson('{"to":"+420777123456"}'));
+Assert::same('Volal +*** *** *** *** *234 vcera', $s->sanitize('Volal +420 777 123 456 1234 vcera'), 'cislo s linkou ma vic cislic nez E.164');
+Assert::same('+*****************890', $s->sanitize('+12345678901234567890'));
+Assert::same('+12345678901234567890123', $s->sanitize('+12345678901234567890123'), 'delsi souvisla rada cislic neni telefon');
 Assert::same('Objednavka 777123456', $s->sanitize('Objednavka 777123456'), 'bez predvolby se od cisla objednavky neda odlisit');
 Assert::same('2026-12-07T10:15:00+01:00', $s->sanitize('2026-12-07T10:15:00+01:00'), 'casove pasmo neni telefon');
 Assert::same('1+2345678901', $s->sanitize('1+2345678901'), 'plus uprostred vyrazu neni predvolba');

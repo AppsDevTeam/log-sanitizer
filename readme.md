@@ -190,6 +190,8 @@ zamaskováno aspoň stejně. Opakované maskování nic nerozbije (`******5399` 
 Výchozí klíče (`DEFAULT_PERSONAL_DATA_KEYS`) se porovnávají stejně jako citlivé:
 `email`, `mail`, `phone`, `tel`, `mobile_number`, `msisdn`, `iban`, `account_number`,
 `bank_account` — tedy i `customerEmail`, `phone_number`, `bankAccountNumber`.
+Klíč končící slovem `id`/`ids` (`phone_id`, `bankAccountId`) nese odkaz na záznam,
+ne údaj, a zůstává celý.
 
 Hodnota, která pod takovým klíčem nevypadá jako údaj, zůstává: e-mail bez `@`
 (`email_template: "welcome"`), datum a čas (`phone_verified_at`), číslo kratší
@@ -210,12 +212,13 @@ new SensitiveDataSanitizer(maskPersonalData: true, personalDataKeys: ['email' =>
 Kdekoli v textu (poznámka, query string, chybová hláška) se najde:
 
 - **e-mail** — lokální část bez `=`, `&`, `?` a `/`, aby v `email=jan@example.com`
-  zůstal název parametru
+  zůstal název parametru; i s diakritikou a IDN doménou (`jiří@příklad.cz`)
 - **IBAN** — jen velkými písmeny a s platným kontrolním součtem (mod 97); malá
   písmena mají i hexadecimální hashe a každý 97. by součtem prošel. Maskuje se
   před kartami: IBAN po čtveřicích obsahuje kandidáta na PAN a každý desátý
   vyvolal planý poplach
-- **telefon** — jen v mezinárodním tvaru s `+` (8–15 číslic)
+- **telefon** — jen v mezinárodním tvaru s `+`, od 8 číslic do 22 znaků (i s linkou
+  nad 15 číslic E.164)
 
 Číslo účtu a telefon bez předvolby se z textu spolehlivě poznat nedají — od čísla
 objednávky nebo časové značky je nic neodliší. Ty pokrývá jen klíč; když chodí
