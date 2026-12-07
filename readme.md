@@ -159,6 +159,71 @@ SensitiveDataSanitizer::detectCardScheme('4111111111111111');   // 'Visa'
 SensitiveDataSanitizer::detectCardScheme('20260831054055');     // null
 ```
 
+## Osobní údaje
+
+E-mail, telefon, IBAN a číslo účtu nejsou tajemství, ale v logu s celou retencí
+ležet nemají (GDPR, minimalizace). **Vypnuté ve výchozím stavu** — projekt, který
+v logu dohledává požadavky podle e-mailu, o to nesmí přijít bez vědomí. Zapnutí:
+
+```php
+new SensitiveDataSanitizer(maskPersonalData: true);
+
+// nebo kopie sdílené služby, třeba jen pro request log
+$sanitizer->withPersonalDataMasking();
+```
+
+Hodnota se **zkracuje, nenahrazuje paušálně** — v logu zůstane to, co je potřeba
+k diagnostice, a ne to, co identifikuje člověka:
+
+| druh | příklad | v logu | proč zůstává |
+|---|---|---|---|
+| e-mail | `jan.novak@example.com` | `***@example.com` | doména ukáže překlep (`gmial.com`) nebo firemní adresu |
+| telefon | `+420 777 123 456` | `+*** *** *** 456` | poslední tři číslice k ověření s klientem, `+` a oddělovače ukážou formát |
+| IBAN | `CZ65 0800 0000 1920 0014 5399` | `CZ** **** **** **** **** 5399` | země a poslední čtyři |
+| číslo účtu | `19-2000145399/0800` | `**-******5399/0800` | poslední čtyři a kód banky (identifikuje banku, ne člověka) |
+
+Z krátkého čísla se poslední číslice neukážou — ukazují se, jen když jich zůstane
+zamaskováno aspoň stejně. Opakované maskování nic nerozbije (`******5399` zůstane).
+
+### Podle klíče
+
+Výchozí klíče (`DEFAULT_PERSONAL_DATA_KEYS`) se porovnávají stejně jako citlivé:
+`email`, `mail`, `phone`, `tel`, `mobile_number`, `msisdn`, `iban`, `account_number`,
+`bank_account` — tedy i `customerEmail`, `phone_number`, `bankAccountNumber`.
+
+Hodnota, která pod takovým klíčem nevypadá jako údaj, zůstává: e-mail bez `@`
+(`email_template: "welcome"`), datum a čas (`phone_verified_at`), číslo kratší
+než 6 číslic (`phone_country_code: "+420"`). Citlivý klíč má přednost —
+`email_token` se maskuje celý.
+
+Vlastní klíče:
+
+```php
+$sanitizer->addPersonalDataKeys(PersonalDataType::Phone, 'contact');
+
+// nebo celá sada
+new SensitiveDataSanitizer(maskPersonalData: true, personalDataKeys: ['email' => ['email', 'login']]);
+```
+
+### Podle obsahu
+
+Kdekoli v textu (poznámka, query string, chybová hláška) se najde:
+
+- **e-mail** — lokální část bez `=`, `&`, `?` a `/`, aby v `email=jan@example.com`
+  zůstal název parametru
+- **IBAN** — jen velkými písmeny a s platným kontrolním součtem (mod 97); malá
+  písmena mají i hexadecimální hashe a každý 97. by součtem prošel. Maskuje se
+  před kartami: IBAN po čtveřicích obsahuje kandidáta na PAN a každý desátý
+  vyvolal planý poplach
+- **telefon** — jen v mezinárodním tvaru s `+` (8–15 číslic)
+
+Číslo účtu a telefon bez předvolby se z textu spolehlivě poznat nedají — od čísla
+objednávky nebo časové značky je nic neodliší. Ty pokrývá jen klíč; když chodí
+pod jiným názvem, přidej ho přes `addPersonalDataKeys()`.
+
+Jméno, adresa ani datum narození se nezkracují — nemají tvar, podle kterého by
+šlo zkrátit smysluplně. Kde vadí, patří do `addSensitiveKeys()` (celá hodnota pryč).
+
 ## Prázdné hodnoty
 
 Prázdná hodnota (`null`, `''`, `[]`) se nemaskuje ani pod citlivým klíčem —
