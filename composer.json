@@ -1,7 +1,7 @@
 {
 	"name": "adt/log-sanitizer",
 	"type": "library",
-	"description": "Removes sensitive data from payloads before they are logged or persisted: masking by key name, per-request secrets, card number detection.",
+	"description": "Removes sensitive data from payloads before they are logged or persisted: masking by key name, per-request secrets, card number detection, shortening of personal data.",
 	"license": "MIT",
 	"authors": [
 		{

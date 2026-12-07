@@ -54,6 +54,20 @@ final class SensitiveDataSanitizer
 	public const array CARD_NUMBER_KEYS = ['pan', 'card_number'];
 
 	/**
+	 * Vychozi klice s osobnimi udaji podle druhu (PersonalDataType). Porovnavaji
+	 * se stejne jako citlive klice - 'phone' zabere i na 'phone_number'
+	 * a 'mobilePhone', kratke 'tel' jen na cele slovo.
+	 *
+	 * Hodnota se NEnahrazuje pausalne, ale zkracuje - viz maskPersonalValue().
+	 */
+	public const array DEFAULT_PERSONAL_DATA_KEYS = [
+		'email' => ['email', 'mail'],
+		'phone' => ['phone', 'tel', 'mobile_number', 'msisdn'],
+		'iban' => ['iban'],
+		'account_number' => ['account_number', 'bank_account'],
+	];
+
+	/**
 	 * Prefixy a delky hlavnich karetnich schemat (ISO/IEC 7812).
 	 *
 	 * POUZIVA SE JEN K ROZPOZNANI SCHEMATU, NE K MASKOVANI. Maskuje se
@@ -118,6 +132,31 @@ final class SensitiveDataSanitizer
 	 */
 	private const string SVG_DOCUMENT_PATTERN = '/^\s*(<\?xml\b[^>]*>\s*)?(<!DOCTYPE\b[^>]*>\s*)?(<!--.*?-->\s*)*<svg[\s>].*<\/svg>\s*$/is';
 
+	/**
+	 * E-mail v textu. Lokalni cast schvalne bez `=`, `&`, `?` a `/`, ktere RFC
+	 * pripousti: v query stringu (`?email=jan@...`) by jinak spolkla i nazev
+	 * parametru.
+	 */
+	private const string EMAIL_PATTERN = '/[A-Za-z0-9._%+*\-]+@((?:[A-Za-z0-9](?:[A-Za-z0-9\-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63})\b/';
+
+	/**
+	 * Telefon v textu jen v mezinarodnim tvaru s `+`. Cislo bez predvolby se
+	 * v textu neda odlisit od cisla objednavky nebo casove znacky - to pokryva
+	 * jen maskovani podle klice.
+	 */
+	private const string PHONE_PATTERN = '/(?<![\w+*])\+\d[\d \-().]{6,20}\d(?!\d)/';
+
+	/**
+	 * IBAN v textu: kompaktni i po ctvericich. Jen velkymi pismeny - mala
+	 * pismena maji i hexadecimalni hashe a kazdy 97. by prosel kontrolou.
+	 * Kandidat je hladovy (muze spolknout slovo za IBANem), proto se v
+	 * maskIbansIn() zkracuje po mezerach, dokud neprojde kontrolou.
+	 */
+	private const string IBAN_PATTERN = '/\b[A-Z]{2}\d{2}(?: ?[A-Z0-9]{4}){2,7}(?: ?[A-Z0-9]{1,4})?\b/';
+
+	/** cislice, od kterych je hodnota pod klicem telefonu nebo uctu povazovana za cislo */
+	private const int PERSONAL_NUMBER_MIN_DIGITS = 6;
+
 	/** @var list<string> tajemstvi registrovana za behu pozadavku */
 	private array $hiddenValues = [];
 
@@ -130,13 +169,23 @@ final class SensitiveDataSanitizer
 	 *        (escape hatch, kdyz porovnani podle slov nestaci)
 	 * @param list<string> $droppedHeaders hlavicky vynechane z logu uplne
 	 * @param bool $maskCardNumbers hledat v hodnotach cisla karet (regex + Luhn)
+	 * @param bool $maskPersonalData zkracovat osobni udaje (e-mail, telefon, IBAN,
+	 *        cislo uctu) podle klice i v textu
+	 * @param array<string, list<string>> $personalDataKeys klice osobnich udaju
+	 *        podle druhu (hodnota PersonalDataType => nazvy klicu)
 	 */
 	public function __construct(
 		private array $sensitiveKeys = self::DEFAULT_SENSITIVE_KEYS,
 		private array $sensitivePatterns = [],
 		private array $droppedHeaders = self::DEFAULT_DROPPED_HEADERS,
 		private bool $maskCardNumbers = true,
+		private bool $maskPersonalData = false,
+		private array $personalDataKeys = self::DEFAULT_PERSONAL_DATA_KEYS,
 	) {
+		// preklep v druhu (konfigurace v neonu) at spadne hned, ne az pri prvnim zapisu logu
+		foreach (array_keys($this->personalDataKeys) as $type) {
+			PersonalDataType::from($type);
+		}
 	}
 
 	/** Prida dalsi citlive klice k vychozim. */
@@ -147,6 +196,45 @@ final class SensitiveDataSanitizer
 		}
 
 		return $this;
+	}
+
+	/**
+	 * Prida klice nesouci osobni udaj daneho druhu, napr. kontakt, pod kterym
+	 * chodi e-mail i telefon:
+	 *
+	 *   $sanitizer->addPersonalDataKeys(PersonalDataType::Phone, 'contact');
+	 */
+	public function addPersonalDataKeys(PersonalDataType $type, string ...$keys): static
+	{
+		foreach ($keys as $key) {
+			$this->personalDataKeys[$type->value][] = $key;
+		}
+
+		return $this;
+	}
+
+	/**
+	 * Kopie, ktera zkracuje osobni udaje. Withrem ze stejneho duvodu jako
+	 * withoutCardNumberMasking(): sdilena sluzba se nesmi prepnout vsem.
+	 */
+	public function withPersonalDataMasking(): self
+	{
+		$clone = clone $this;
+		$clone->maskPersonalData = true;
+
+		return $clone;
+	}
+
+	/** Druh osobniho udaje, ktery klic nese, nebo null. */
+	public function personalDataType(string $key): ?PersonalDataType
+	{
+		foreach ($this->personalDataKeys as $type => $keys) {
+			if (self::matchesKey($key, $keys)) {
+				return PersonalDataType::from($type);
+			}
+		}
+
+		return null;
 	}
 
 	/**
@@ -281,9 +369,21 @@ final class SensitiveDataSanitizer
 					continue;
 				}
 
-				$output[$cleanKey] = $this->isSensitiveKey($cleanKey)
-					? self::MASK
-					: $this->sanitizeAt($value, $childPath);
+				if ($this->isSensitiveKey($cleanKey)) {
+					$output[$cleanKey] = self::MASK;
+					continue;
+				}
+
+				if ($this->maskPersonalData
+					&& (is_string($value) || is_int($value))
+					&& ($type = $this->personalDataType($cleanKey)) !== null
+				) {
+					$masked = self::maskPersonalValue($type, $this->sanitizeAt((string) $value, $childPath));
+					$output[$cleanKey] = is_int($value) && $masked === (string) $value ? $value : $masked;
+					continue;
+				}
+
+				$output[$cleanKey] = $this->sanitizeAt($value, $childPath);
 			}
 
 			return $output;
@@ -454,11 +554,176 @@ final class SensitiveDataSanitizer
 			return 'md5:' . md5($value);
 		}
 
+		// pred kartami: IBAN po ctvericich jinak obsahuje kandidata na PAN
+		// ("0000 1920 0014 5399") a kazdy desaty by vyvolal plany poplach
+		if ($this->maskPersonalData) {
+			$value = self::maskPersonalDataIn($value);
+		}
+
 		if ($this->maskCardNumbers) {
 			$value = $this->maskCardNumbersIn($value, $path);
 		}
 
 		return $value;
+	}
+
+	/**
+	 * Osobni udaje rozpoznatelne podle obsahu: e-mail, IBAN (s kontrolnim
+	 * souctem) a telefon v mezinarodnim tvaru. Cislo uctu ani telefon bez
+	 * predvolby se z textu spolehlive poznat nedaji, ty pokryva klic.
+	 */
+	private static function maskPersonalDataIn(string $value): string
+	{
+		if (str_contains($value, '@')) {
+			$value = preg_replace(self::EMAIL_PATTERN, self::MASK . '@$1', $value) ?? $value;
+		}
+
+		$value = self::maskIbansIn($value);
+
+		if (str_contains($value, '+')) {
+			$value = preg_replace_callback(
+				self::PHONE_PATTERN,
+				static function (array $match): string {
+					$digits = strlen(preg_replace('/\D/', '', $match[0]) ?? '');
+
+					// E.164 ma nejvys 15 cislic; delsi je neco jineho
+					return $digits >= 8 && $digits <= 15 ? self::maskDigits($match[0], 3, 0) : $match[0];
+				},
+				$value,
+			) ?? $value;
+		}
+
+		return $value;
+	}
+
+	private static function maskIbansIn(string $value): string
+	{
+		return preg_replace_callback(
+			self::IBAN_PATTERN,
+			static function (array $match): string {
+				$candidate = $match[0];
+
+				// hladovy kandidat mohl spolknout i slovo za IBANem - zkracuje se
+				// po mezerach, ne po znacich: kazda dalsi zkouska je dalsi 1:97
+				// sance, ze kontrolou projde nahodny token
+				$iban = $candidate;
+				while (!self::isIbanValid(str_replace(' ', '', $iban))) {
+					$space = strrpos($iban, ' ');
+					if ($space === false) {
+						return $candidate;
+					}
+					$iban = substr($iban, 0, $space);
+				}
+
+				return self::maskIban($iban) . substr($candidate, strlen($iban));
+			},
+			$value,
+		) ?? $value;
+	}
+
+	/**
+	 * Zkrati hodnotu pod klicem s osobnim udajem tak, aby v logu zustalo, co je
+	 * potreba k diagnostice:
+	 *
+	 *  - e-mail: `***@example.com` - domena ukaze preklep (gmial.com) nebo
+	 *    firemni adresu, lokalni cast je to, co identifikuje cloveka
+	 *  - telefon: `+*********456` - posledni tri cislice staci k overeni
+	 *    s klientem, `+` a oddelovace ukazi format
+	 *  - IBAN: `CZ** **** **** **** **** 5399` - zeme a posledni ctyri
+	 *  - cislo uctu: `******5399/0800` - posledni ctyri a kod banky
+	 *
+	 * Hodnota, ktera tak nevypada (e-mail bez `@`, datum ve `phone_verified_at`,
+	 * kratke cislo), zustava - je to priznak nebo cas, ne kontakt.
+	 */
+	private static function maskPersonalValue(PersonalDataType $type, string $value): string
+	{
+		if (preg_match('/^\d{4}-\d{2}-\d{2}([T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?)?(Z|[+\-]\d{2}:?\d{2})?$/', $value) === 1) {
+			return $value;
+		}
+
+		return match ($type) {
+			PersonalDataType::Email => ($at = strrpos($value, '@')) === false
+				? $value
+				: self::MASK . substr($value, $at),
+			PersonalDataType::Phone => self::maskDigits($value, 3, self::PERSONAL_NUMBER_MIN_DIGITS),
+			PersonalDataType::Iban => preg_match('/^[A-Z]{2}\d{2}[A-Z0-9 ]{11,40}$/i', trim($value)) === 1
+				? self::maskIban($value)
+				: self::maskAccountNumber($value),
+			PersonalDataType::AccountNumber => self::maskAccountNumber($value),
+		};
+	}
+
+	/** `CZ65 0800 ... 5399` -> `CZ** **** ... 5399`: zeme a posledni ctyri znaky. */
+	private static function maskIban(string $iban): string
+	{
+		$total = preg_match_all('/[A-Za-z0-9*]/', $iban);
+		$position = 0;
+
+		return preg_replace_callback(
+			'/[A-Za-z0-9*]/',
+			static function (array $match) use (&$position, $total): string {
+				$position++;
+
+				return $position <= 2 || $position > $total - 4 ? $match[0] : '*';
+			},
+			$iban,
+		) ?? self::MASK;
+	}
+
+	/** `19-2000145399/0800` -> `**-******5399/0800`: kod banky zustava, identifikuje banku, ne cloveka. */
+	private static function maskAccountNumber(string $value): string
+	{
+		if (preg_match('~^(.*?)(/\s*\d{4})\s*$~', $value, $matches) === 1) {
+			return self::maskDigits($matches[1], 4, 0) . $matches[2];
+		}
+
+		return self::maskDigits($value, 4, self::PERSONAL_NUMBER_MIN_DIGITS);
+	}
+
+	/**
+	 * Nahradi cislice hvezdickou krome poslednich $keep. Posledni cislice se
+	 * ukazi jen tehdy, kdyz jich zustane zamaskovano aspon stejne - jinak by
+	 * z kratkeho cisla zbyla vetsina. Hodnota s mene nez $minDigits ciframi
+	 * se nemeni.
+	 *
+	 * Uz zamaskovane pozice (`*`) se pocitaji jako cislice, takze opakovane
+	 * maskovani nic dalsiho neschova: `******5399` zustane, jak je.
+	 */
+	private static function maskDigits(string $value, int $keep, int $minDigits): string
+	{
+		$total = preg_match_all('/[\d*]/', $value);
+		if (preg_match('/\d/', $value) !== 1 || $total < $minDigits) {
+			return $value;
+		}
+
+		$visible = $total >= 2 * $keep ? $keep : 0;
+		$position = 0;
+
+		return preg_replace_callback(
+			'/[\d*]/',
+			static function (array $match) use (&$position, $total, $visible): string {
+				return ++$position > $total - $visible ? $match[0] : '*';
+			},
+			$value,
+		) ?? self::MASK;
+	}
+
+	/** ISO 13616: prvni ctyri znaky na konec, pismena na cisla, zbytek po deleni 97 je 1. */
+	private static function isIbanValid(string $iban): bool
+	{
+		if (preg_match('/^[A-Z]{2}\d{2}[A-Z0-9]{11,30}$/', $iban) !== 1) {
+			return false;
+		}
+
+		$remainder = 0;
+		foreach (str_split(substr($iban, 4) . substr($iban, 0, 4)) as $char) {
+			$number = ctype_digit($char) ? $char : (string) (ord($char) - 55);
+			foreach (str_split($number) as $digit) {
+				$remainder = ($remainder * 10 + (int) $digit) % 97;
+			}
+		}
+
+		return $remainder === 1;
 	}
 
 	/**
